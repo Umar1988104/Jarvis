@@ -1,73 +1,35 @@
 """
-JARVIS - Phase 1 + 2 (v1.1)
-Free stack: SpeechRecognition (Google free web STT) + pyttsx3 (offline TTS).
+JARVIS v2 - voice + fast skills + free LLM brain (Groq) + tools + memory.
 
-v1.1 changes:
-- Wake word is OFF by default (REQUIRE_WAKE_WORD = False) so it just works.
-- Fuzzy wake-word matching (catches "javed", "javis", "travis", ...).
-- Once woken, Jarvis stays awake for AWAKE_SECONDS (no need to repeat the name).
-- Skills match even with filler words ("can you open youtube", "please play ...").
-- More apps added (telegram, whatsapp, spotify, word, excel, ...).
-- Prints why a sentence was ignored.
+Flow for every command:
+  1. Exit words are handled locally.
+  2. Short commands that match a rule ("open chrome", "what's the time") run instantly.
+  3. Everything else goes to the LLM brain, which can call your laptop tools.
+  4. If the brain is unavailable (no key / no internet), rule skills still work.
 """
 import datetime
 import difflib
-import os
 import random
 import re
-import subprocess
 import time
-import urllib.parse
-import webbrowser
 
-import psutil
 import pyttsx3
 import speech_recognition as sr
+
+import actions
+from brain import Brain
 
 # ---------------- CONFIG ----------------
 NAME = "Jarvis"
 USER = "Umar"
 REQUIRE_WAKE_WORD = False         # True = only react after you say "Jarvis"
-AWAKE_SECONDS = 30                # after wake word, stay awake this long
-NOTES_FILE = "jarvis_notes.txt"
+AWAKE_SECONDS = 30
 SPEECH_LANG = "en-IN"             # use "en-US" if recognition feels off
+FAST_WORDS = 6                    # commands up to this many words try the instant rules first
 
-# Things Google often hears instead of "jarvis"
 WAKE_VARIANTS = {
     "jarvis", "javed", "javis", "jarves", "jarwis", "jarvish", "jarvi",
     "travis", "jarvin", "jarvas", "jarvice", "jarvic",
-}
-
-APPS = {
-    "chrome": "start chrome",
-    "notepad": "start notepad",
-    "calculator": "start calc",
-    "command prompt": "start cmd",
-    "cmd": "start cmd",
-    "file explorer": "start explorer",
-    "explorer": "start explorer",
-    "paint": "start mspaint",
-    "settings": "start ms-settings:",
-    "task manager": "start taskmgr",
-    "camera": "start microsoft.windows.camera:",
-    "telegram": "start tg:",
-    "whatsapp": "start whatsapp:",
-    "spotify": "start spotify:",
-    "word": "start winword",
-    "excel": "start excel",
-    "powerpoint": "start powerpnt",
-    "vs code": "code",
-    "visual studio code": "code",
-    "code": "code",
-}
-SITES = {
-    "youtube": "https://www.youtube.com",
-    "google": "https://www.google.com",
-    "github": "https://github.com",
-    "gmail": "https://mail.google.com",
-    "linkedin": "https://www.linkedin.com",
-    "claude": "https://claude.ai",
-    "whatsapp web": "https://web.whatsapp.com",
 }
 JOKES = [
     "Why do programmers prefer dark mode? Because light attracts bugs.",
@@ -80,7 +42,7 @@ JOKES = [
 engine = pyttsx3.init()
 engine.setProperty("rate", 175)
 for v in engine.getProperty("voices"):
-    if "david" in v.name.lower():  # deeper male Windows voice, if installed
+    if "david" in v.name.lower():
         engine.setProperty("voice", v.id)
         break
 
@@ -89,6 +51,14 @@ def speak(text):
     print(f"{NAME}: {text}")
     engine.say(text)
     engine.runAndWait()
+
+
+def for_speech(text):
+    """Strip markdown / emojis so the voice doesn't read symbols."""
+    text = text.replace("\u2019", "'").replace("\u2018", "'")
+    text = re.sub(r"[*_`#>|]+", "", text)
+    text = re.sub(r"[^\x00-\x7F]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
 # ---------------- VOICE INPUT ----------------
@@ -119,118 +89,111 @@ def listen():
         return ""
 
 
-# ---------------- SKILLS ----------------
-def greeting():
-    h = datetime.datetime.now().hour
-    return "Good morning" if h < 12 else "Good afternoon" if h < 17 else "Good evening"
+# ---------------- BRAIN + TOOLS ----------------
+brain = Brain(USER, NAME)
 
 
-def skill_time(cmd):
-    speak("It's " + datetime.datetime.now().strftime("%I:%M %p").lstrip("0"))
+def register_tools():
+    obj = lambda props, req=(): {"type": "object", "properties": props, "required": list(req)}
+    s = {"type": "string"}
+    brain.register_tool(
+        "open_app", "Open an app or well-known site on the laptop.",
+        obj({"name": {"type": "string", "enum": sorted(set(actions.APPS) | set(actions.SITES))}}, ["name"]),
+        lambda name: actions.open_target(name))
+    brain.register_tool(
+        "open_website", "Open any website in the browser (use when open_app has no match).",
+        obj({"url": s}, ["url"]), lambda url: actions.open_website(url))
+    brain.register_tool(
+        "play_youtube", "Search YouTube for a song, video or topic and open the results.",
+        obj({"query": s}, ["query"]), lambda query: actions.play_youtube(query))
+    brain.register_tool(
+        "google_search", "Search Google in the browser.",
+        obj({"query": s}, ["query"]), lambda query: actions.google_search(query))
+    brain.register_tool(
+        "get_time_and_date", "Get the laptop's current local time and date.",
+        obj({}), lambda: actions.get_time_and_date())
+    brain.register_tool(
+        "get_weather", "Get the current weather for a city. Omit city for the user's home city.",
+        obj({"city": s}), lambda city=None: actions.get_weather(city))
+    brain.register_tool(
+        "set_volume", "Change the laptop's volume.",
+        obj({"action": {"type": "string", "enum": ["up", "down", "mute"]}}, ["action"]),
+        lambda action: actions.set_volume(action))
+    brain.register_tool(
+        "system_status", "Report CPU, memory and battery status of the laptop.",
+        obj({}), lambda: actions.system_status())
+    brain.register_tool(
+        "save_note", "Save a note to the user's notes file.",
+        obj({"text": s}, ["text"]), lambda text: actions.save_note(text))
+    brain.register_tool(
+        "read_notes", "Read back the user's latest notes.",
+        obj({}), lambda: actions.read_notes())
 
 
-def skill_date(cmd):
-    speak("Today is " + datetime.datetime.now().strftime("%A, %d %B %Y"))
+register_tools()
+
+
+# ---------------- FAST RULE SKILLS (instant, work offline) ----------------
+def skill_time(cmd): speak(actions.get_time())
+def skill_date(cmd): speak(actions.get_date())
 
 
 def skill_play(cmd):
     m = re.search(r"\bplay (.+?)(?: on youtube)?$", cmd)
-    query = m.group(1) if m else cmd
-    speak(f"Searching YouTube for {query}")
-    webbrowser.open("https://www.youtube.com/results?search_query=" + urllib.parse.quote(query))
+    speak(actions.play_youtube(m.group(1) if m else cmd))
 
 
 def skill_open(cmd):
     m = re.search(r"\b(?:open|launch)\s+(.+)", cmd)
-    target = (m.group(1) if m else cmd).strip(" .")
-    target = re.sub(r"^(the|my)\s+", "", target)
-    if target in APPS:
-        speak(f"Opening {target}")
-        os.system(APPS[target])
-    elif target in SITES:
-        speak(f"Opening {target}")
-        webbrowser.open(SITES[target])
-    else:
-        speak(f"I don't know how to open {target} yet.")
+    speak(actions.open_target(m.group(1) if m else cmd))
 
 
 def skill_search(cmd):
     m = re.search(r"\b(?:search|google|look up)(?: for)? (.+)", cmd)
-    query = m.group(1) if m else cmd
-    speak(f"Searching Google for {query}")
-    webbrowser.open("https://www.google.com/search?q=" + urllib.parse.quote(query))
+    speak(actions.google_search(m.group(1) if m else cmd))
 
 
 def skill_note(cmd):
-    m = re.search(r"(?:take a note|note down|note|remember)(?: that)? (.+)", cmd)
-    if not m:
-        speak("What should I note down?")
-        return
-    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-    with open(NOTES_FILE, "a", encoding="utf-8") as f:
-        f.write(f"[{stamp}] {m.group(1)}\n")
-    speak("Noted.")
+    m = re.search(r"(?:take a note|note down|note)(?: that)? (.+)", cmd)
+    speak(actions.save_note(m.group(1)) if m else "What should I note down?")
 
 
-def skill_read_notes(cmd):
-    if not os.path.exists(NOTES_FILE):
-        speak("You have no notes yet.")
-        return
-    with open(NOTES_FILE, encoding="utf-8") as f:
-        lines = f.read().strip().splitlines()[-5:]
-    if not lines:
-        speak("You have no notes yet.")
-        return
-    speak("Your latest notes are. " + ". ".join(re.sub(r"^\[.*?\]\s*", "", l) for l in lines))
-
-
-def _press_key(code, times=5):
-    script = f"$w=New-Object -ComObject WScript.Shell; 1..{times} | ForEach-Object {{ $w.SendKeys([char]{code}) }}"
-    subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True)
+def skill_read_notes(cmd): speak(actions.read_notes())
 
 
 def skill_volume(cmd):
-    if "up" in cmd or "increase" in cmd:
-        _press_key(175)
-        speak("Volume up.")
-    elif "down" in cmd or "decrease" in cmd or "lower" in cmd:
-        _press_key(174)
-        speak("Volume down.")
-    else:
-        _press_key(173, 1)
-        speak("Toggled mute.")
+    action = "up" if ("up" in cmd or "increase" in cmd) else \
+             "down" if ("down" in cmd or "decrease" in cmd or "lower" in cmd) else "mute"
+    speak(actions.set_volume(action))
 
 
-def skill_status(cmd):
-    cpu = psutil.cpu_percent(interval=1)
-    ram = psutil.virtual_memory().percent
-    msg = f"CPU is at {cpu:.0f} percent and memory is at {ram:.0f} percent."
-    batt = psutil.sensors_battery()
-    if batt:
-        msg += f" Battery is at {batt.percent:.0f} percent" + (", charging." if batt.power_plugged else ".")
-    speak(msg)
+def skill_status(cmd): speak(actions.system_status())
 
 
-def skill_joke(cmd):
-    speak(random.choice(JOKES))
+def skill_weather(cmd):
+    m = re.search(r"weather (?:in|at|for) (.+)", cmd)
+    speak(actions.get_weather(m.group(1) if m else None))
 
 
-def skill_intro(cmd):
-    speak(f"I am {NAME}, your personal assistant, built by {USER}. I am still learning.")
+def skill_joke(cmd): speak(random.choice(JOKES))
+def skill_intro(cmd): speak(f"I am {NAME}, your personal assistant, built by {USER}. I am still learning.")
+def skill_hello(cmd): speak(f"Hello {USER}. How can I help?")
 
 
-def skill_hello(cmd):
-    speak(f"Hello {USER}. How can I help?")
+def skill_reset(cmd):
+    brain.reset_conversation()
+    speak("Conversation cleared.")
 
 
-# (regex pattern, function) - checked in order, first match wins
 SKILLS = [
     (r"\b(what'?s the time|what time|current time|time now|tell me the time)\b", skill_time),
-    (r"\b(date|what day|today'?s day)\b", skill_date),
+    (r"\b(what'?s the date|today'?s date|what day|today'?s day)\b", skill_date),
+    (r"\b(reset|clear|forget) (the |our )?(chat|conversation)\b", skill_reset),
+    (r"\bweather\b", skill_weather),
     (r"\bplay\b", skill_play),
     (r"\b(open|launch)\b", skill_open),
     (r"\b(read|show) (my )?notes\b", skill_read_notes),
-    (r"\b(take a note|note down|remember)\b|^note\b", skill_note),
+    (r"\b(take a note|note down)\b|^note\b", skill_note),
     (r"\b(search|google|look up)\b", skill_search),
     (r"\b(volume|mute|unmute)\b", skill_volume),
     (r"\b(system status|battery|cpu|ram|how is my (pc|laptop|system))\b", skill_status),
@@ -238,7 +201,7 @@ SKILLS = [
     (r"\b(who are you|your name|introduce yourself)\b", skill_intro),
     (r"^(hello|hi|hey|good morning|good evening)\b", skill_hello),
 ]
-EXIT_WORDS = ("goodbye", "good bye", "shut down", "exit", "go to sleep", "stop listening")
+EXIT_RE = r"\b(goodbye|good bye|shut down jarvis|power down|go to sleep|stop listening)\b"
 FILLERS = ("can you", "could you", "please", "let's get started", "lets get started", "hey", "ok", "okay")
 
 
@@ -254,27 +217,53 @@ def clean(cmd):
     return cmd
 
 
-def handle(cmd):
-    cmd = clean(cmd)
-    if any(w in cmd for w in EXIT_WORDS):
-        speak(f"Goodbye {USER}. Powering down.")
-        return "exit"
+def run_rules(cmd):
     for pattern, func in SKILLS:
         if re.search(pattern, cmd):
             func(cmd)
+            return True
+    return False
+
+
+def handle(cmd):
+    cmd = clean(cmd)
+    if re.search(EXIT_RE, cmd) or cmd in ("exit", "quit", "shut down"):
+        speak(f"Goodbye {USER}. Powering down.")
+        return "exit"
+
+    is_compound = re.search(r"\b(and|then|also)\b", cmd) is not None  # multi-step -> let the brain handle it
+    if (len(cmd.split()) <= FAST_WORDS and not is_compound) or not brain.available:
+        if run_rules(cmd):
             return None
-    speak("I don't have a skill for that yet. My brain upgrade is coming in the next phase.")
+
+    if brain.available:
+        try:
+            speak(for_speech(brain.ask(cmd)))
+            return None
+        except PermissionError:
+            speak("My brain key was rejected. Please check the Groq API key.")
+        except ConnectionError:
+            speak("I can't reach my brain. Check your internet.")
+        except Exception as e:
+            print("[brain error]", e)
+            speak("My brain had a problem with that one.")
+
+    if not run_rules(cmd):
+        speak("I don't have a skill for that right now.")
     return None
 
 
 # ---------------- WAKE WORD ----------------
+def greeting():
+    h = datetime.datetime.now().hour
+    return "Good morning" if h < 12 else "Good afternoon" if h < 17 else "Good evening"
+
+
 def is_wake(word):
     word = word.strip(" ,.!?")
     if not word:
         return False
-    if word in WAKE_VARIANTS:
-        return True
-    return difflib.SequenceMatcher(None, word, "jarvis").ratio() >= 0.75
+    return word in WAKE_VARIANTS or difflib.SequenceMatcher(None, word, "jarvis").ratio() >= 0.75
 
 
 def extract_command(text):
@@ -292,6 +281,9 @@ def extract_command(text):
 def main():
     calibrate()
     speak(f"{greeting()}, {USER}. {NAME} is online.")
+    if not brain.available:
+        print("[info] GROQ_API_KEY not found - running in basic mode (rule skills only).")
+        speak("I'm in basic mode because my brain key is missing.")
     awake_until = 0.0
     while True:
         text = listen()
