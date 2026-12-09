@@ -1,35 +1,41 @@
 """
-JARVIS v2 - voice + fast skills + free LLM brain (Groq) + tools + memory.
+JARVIS v3 - natural voice (English + Hindi), Whisper hearing, smart browser control,
+free LLM brain with tools, and memory.
 
 Flow for every command:
   1. Exit words are handled locally.
-  2. Short commands that match a rule ("open chrome", "what's the time") run instantly.
-  3. Everything else goes to the LLM brain, which can call your laptop tools.
-  4. If the brain is unavailable (no key / no internet), rule skills still work.
+  2. Short, unambiguous commands ("what's the time", "open youtube") run instantly.
+  3. Everything else goes to the LLM brain, which sees what's on screen and calls tools.
+  4. If the brain is unavailable (no key / no internet), basic rule skills still work.
 """
 import datetime
 import difflib
 import random
 import re
+import sys
 import time
 
-import pyttsx3
-import speech_recognition as sr
+try:  # let the console print Hindi without crashing
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 
 import actions
+import browser
 from brain import Brain
+from voice import calibrate, listen, speak
 
 # ---------------- CONFIG ----------------
 NAME = "Jarvis"
 USER = "Umar"
 REQUIRE_WAKE_WORD = False         # True = only react after you say "Jarvis"
 AWAKE_SECONDS = 30
-SPEECH_LANG = "en-IN"             # use "en-US" if recognition feels off
-FAST_WORDS = 6                    # commands up to this many words try the instant rules first
+FAST_WORDS = 6                    # short commands up to this many words try instant rules first
 
 WAKE_VARIANTS = {
     "jarvis", "javed", "javis", "jarves", "jarwis", "jarvish", "jarvi",
     "travis", "jarvin", "jarvas", "jarvice", "jarvic",
+    "जार्विस", "जारविस", "जर्विस", "जार्वीस", "जरवीस",
 }
 JOKES = [
     "Why do programmers prefer dark mode? Because light attracts bugs.",
@@ -38,117 +44,95 @@ JOKES = [
     "A SQL query walks into a bar, walks up to two tables and asks: can I join you?",
 ]
 
-# ---------------- VOICE OUTPUT ----------------
-engine = pyttsx3.init()
-engine.setProperty("rate", 175)
-for v in engine.getProperty("voices"):
-    if "david" in v.name.lower():
-        engine.setProperty("voice", v.id)
-        break
-
-
-def speak(text):
-    print(f"{NAME}: {text}")
-    engine.say(text)
-    engine.runAndWait()
+EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200d]+")
 
 
 def for_speech(text):
-    """Strip markdown / emojis so the voice doesn't read symbols."""
+    """Strip markdown / emojis so the voice doesn't read symbols (Hindi text is kept)."""
     text = text.replace("\u2019", "'").replace("\u2018", "'")
-    text = re.sub(r"[*_`#>|]+", "", text)
-    text = re.sub(r"[^\x00-\x7F]+", " ", text)
+    text = re.sub(r"[*_`#>|~]+", "", text)
+    text = EMOJI_RE.sub(" ", text)
     return re.sub(r"\s+", " ", text).strip()
 
 
-# ---------------- VOICE INPUT ----------------
-recognizer = sr.Recognizer()
-recognizer.dynamic_energy_threshold = True
-recognizer.pause_threshold = 0.8
-
-
-def calibrate():
-    with sr.Microphone() as source:
-        print("Calibrating for background noise (stay quiet for a second)...")
-        recognizer.adjust_for_ambient_noise(source, duration=1)
-
-
-def listen():
-    with sr.Microphone() as source:
-        print("Listening...")
-        try:
-            audio = recognizer.listen(source, timeout=8, phrase_time_limit=12)
-        except sr.WaitTimeoutError:
-            return ""
-    try:
-        return recognizer.recognize_google(audio, language=SPEECH_LANG).lower()
-    except sr.UnknownValueError:
-        return ""
-    except sr.RequestError:
-        speak("I can't reach the speech service. Please check your internet.")
-        return ""
-
-
 # ---------------- BRAIN + TOOLS ----------------
-brain = Brain(USER, NAME)
+brain = Brain(USER, NAME, context_provider=browser.state)
+
+
+def open_anything(name):
+    key = re.sub(r"^(the|my)\s+", "", (name or "").strip(" .").lower())
+    if key in actions.SITES:          # websites open in Jarvis's controllable browser
+        return browser.open_site(actions.SITES[key])
+    return actions.open_target(key)   # desktop apps
 
 
 def register_tools():
     obj = lambda props, req=(): {"type": "object", "properties": props, "required": list(req)}
     s = {"type": "string"}
-    brain.register_tool(
-        "open_app", "Open an app or well-known site on the laptop.",
+    n = {"type": "number"}
+    reg = brain.register_tool
+
+    reg("open_app", "Open a desktop app or a well-known website.",
         obj({"name": {"type": "string", "enum": sorted(set(actions.APPS) | set(actions.SITES))}}, ["name"]),
-        lambda name: actions.open_target(name))
-    brain.register_tool(
-        "open_website", "Open any website in the browser (use when open_app has no match).",
-        obj({"url": s}, ["url"]), lambda url: actions.open_website(url))
-    brain.register_tool(
-        "play_youtube", "Search YouTube for a song, video or topic and open the results.",
-        obj({"query": s}, ["query"]), lambda query: actions.play_youtube(query))
-    brain.register_tool(
-        "google_search", "Search Google in the browser.",
+        lambda name: open_anything(name))
+    reg("open_website", "Open any website address in Jarvis's browser (use when open_app has no match).",
+        obj({"url": s}, ["url"]), lambda url: browser.open_site(url))
+    reg("youtube_play", "Search YouTube for a song/video by name and START PLAYING a result. rank=1 is the top result.",
+        obj({"query": s, "rank": n}, ["query"]), lambda query, rank=1: browser.youtube_play(query, rank))
+    reg("youtube_search", "Show YouTube search results WITHOUT playing anything.",
+        obj({"query": s}, ["query"]), lambda query: browser.youtube_search(query))
+    reg("play_nth_video", "Click and play the Nth video visible on the YouTube page that is already on screen "
+        "(1 = first). Use for 'play the first video', 'play the third one'.",
+        obj({"n": n}, ["n"]), lambda n=1: browser.play_nth_video(n))
+    reg("media_control", "Control the video playing in the browser.",
+        obj({"action": {"type": "string", "enum": [
+            "pause", "play", "toggle", "mute", "unmute", "fullscreen", "skip_ad", "next", "previous",
+            "forward", "backward", "speed", "restart", "volume_up", "volume_down", "captions"]},
+             "amount": {"type": "number", "description": "seconds for forward/backward, rate for speed"}}, ["action"]),
+        lambda action, amount=None: browser.media_control(action, amount))
+    reg("browser_scroll", "Scroll the current browser page.",
+        obj({"direction": {"type": "string", "enum": ["down", "up", "top", "bottom"]}}, ["direction"]),
+        lambda direction="down": browser.browser_scroll(direction))
+    reg("browser_click_text", "Click a link or button on the current page by its visible text.",
+        obj({"text": s}, ["text"]), lambda text: browser.click_text(text))
+    reg("browser_back", "Go back to the previous page in the browser.", obj({}), lambda: browser.browser_back())
+    reg("close_browser", "Close Jarvis's browser window.", obj({}), lambda: browser.close_browser())
+    reg("google_search", "Search Google in the user's default browser.",
         obj({"query": s}, ["query"]), lambda query: actions.google_search(query))
-    brain.register_tool(
-        "get_time_and_date", "Get the laptop's current local time and date.",
-        obj({}), lambda: actions.get_time_and_date())
-    brain.register_tool(
-        "get_weather", "Get the current weather for a city. Omit city for the user's home city.",
+    reg("get_time_and_date", "Get the laptop's current local time and date.", obj({}), lambda: actions.get_time_and_date())
+    reg("get_weather", "Get the current weather for a city. Omit city for the user's home city.",
         obj({"city": s}), lambda city=None: actions.get_weather(city))
-    brain.register_tool(
-        "set_volume", "Change the laptop's volume.",
+    reg("set_volume", "Change the LAPTOP's system volume (not the video's volume).",
         obj({"action": {"type": "string", "enum": ["up", "down", "mute"]}}, ["action"]),
         lambda action: actions.set_volume(action))
-    brain.register_tool(
-        "system_status", "Report CPU, memory and battery status of the laptop.",
-        obj({}), lambda: actions.system_status())
-    brain.register_tool(
-        "save_note", "Save a note to the user's notes file.",
-        obj({"text": s}, ["text"]), lambda text: actions.save_note(text))
-    brain.register_tool(
-        "read_notes", "Read back the user's latest notes.",
-        obj({}), lambda: actions.read_notes())
+    reg("system_status", "Report CPU, memory and battery status of the laptop.", obj({}), lambda: actions.system_status())
+    reg("save_note", "Save a note to the user's notes file.", obj({"text": s}, ["text"]), lambda text: actions.save_note(text))
+    reg("read_notes", "Read back the user's latest notes.", obj({}), lambda: actions.read_notes())
 
 
 register_tools()
 
 
-# ---------------- FAST RULE SKILLS (instant, work offline) ----------------
+# ---------------- FAST RULE SKILLS (instant) ----------------
+# A skill returns False when it decides NOT to handle the command (it then falls through to the brain).
 def skill_time(cmd): speak(actions.get_time())
 def skill_date(cmd): speak(actions.get_date())
 
 
-def skill_play(cmd):
+def skill_open(cmd):
+    m = re.search(r"\b(?:open|launch)\s+(.+)", cmd)
+    key = re.sub(r"^(the|my)\s+", "", (m.group(1) if m else "").strip(" ."))
+    if key not in actions.APPS and key not in actions.SITES:
+        return False                   # unknown target -> let the brain figure it out
+    speak(open_anything(key))
+
+
+def skill_play_offline(cmd):
     m = re.search(r"\bplay (.+?)(?: on youtube)?$", cmd)
     speak(actions.play_youtube(m.group(1) if m else cmd))
 
 
-def skill_open(cmd):
-    m = re.search(r"\b(?:open|launch)\s+(.+)", cmd)
-    speak(actions.open_target(m.group(1) if m else cmd))
-
-
-def skill_search(cmd):
+def skill_search_offline(cmd):
     m = re.search(r"\b(?:search|google|look up)(?: for)? (.+)", cmd)
     speak(actions.google_search(m.group(1) if m else cmd))
 
@@ -185,21 +169,24 @@ def skill_reset(cmd):
     speak("Conversation cleared.")
 
 
-SKILLS = [
+FAST_SKILLS = [
     (r"\b(what'?s the time|what time|current time|time now|tell me the time)\b", skill_time),
     (r"\b(what'?s the date|today'?s date|what day|today'?s day)\b", skill_date),
     (r"\b(reset|clear|forget) (the |our )?(chat|conversation)\b", skill_reset),
     (r"\bweather\b", skill_weather),
-    (r"\bplay\b", skill_play),
-    (r"\b(open|launch)\b", skill_open),
+    (r"^(open|launch)\b", skill_open),
     (r"\b(read|show) (my )?notes\b", skill_read_notes),
     (r"\b(take a note|note down)\b|^note\b", skill_note),
-    (r"\b(search|google|look up)\b", skill_search),
     (r"\b(volume|mute|unmute)\b", skill_volume),
     (r"\b(system status|battery|cpu|ram|how is my (pc|laptop|system))\b", skill_status),
     (r"\bjoke\b", skill_joke),
     (r"\b(who are you|your name|introduce yourself)\b", skill_intro),
     (r"^(hello|hi|hey|good morning|good evening)\b", skill_hello),
+]
+# Only used when the brain is unavailable (these are too context-blind to trust otherwise)
+OFFLINE_SKILLS = [
+    (r"\bplay\b", skill_play_offline),
+    (r"\b(search|google|look up)\b", skill_search_offline),
 ]
 EXIT_RE = r"\b(goodbye|good bye|shut down jarvis|power down|go to sleep|stop listening)\b"
 FILLERS = ("can you", "could you", "please", "let's get started", "lets get started", "hey", "ok", "okay")
@@ -217,10 +204,11 @@ def clean(cmd):
     return cmd
 
 
-def run_rules(cmd):
-    for pattern, func in SKILLS:
+def run_rules(cmd, offline=False):
+    for pattern, func in FAST_SKILLS + (OFFLINE_SKILLS if offline else []):
         if re.search(pattern, cmd):
-            func(cmd)
+            if func(cmd) is False:
+                continue
             return True
     return False
 
@@ -231,9 +219,9 @@ def handle(cmd):
         speak(f"Goodbye {USER}. Powering down.")
         return "exit"
 
-    is_compound = re.search(r"\b(and|then|also)\b", cmd) is not None  # multi-step -> let the brain handle it
+    is_compound = re.search(r"\b(and|then|also)\b", cmd) is not None   # multi-step -> brain
     if (len(cmd.split()) <= FAST_WORDS and not is_compound) or not brain.available:
-        if run_rules(cmd):
+        if run_rules(cmd, offline=not brain.available):
             return None
 
     if brain.available:
@@ -247,9 +235,10 @@ def handle(cmd):
         except Exception as e:
             print("[brain error]", e)
             speak("My brain had a problem with that one.")
+        if run_rules(cmd, offline=True):
+            return None
 
-    if not run_rules(cmd):
-        speak("I don't have a skill for that right now.")
+    speak("I don't have a skill for that right now.")
     return None
 
 
@@ -282,7 +271,7 @@ def main():
     calibrate()
     speak(f"{greeting()}, {USER}. {NAME} is online.")
     if not brain.available:
-        print("[info] GROQ_API_KEY not found - running in basic mode (rule skills only).")
+        print("[info] GROQ_API_KEY not found - basic mode (rule skills, Google speech recognition).")
         speak("I'm in basic mode because my brain key is missing.")
     awake_until = 0.0
     while True:

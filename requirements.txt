@@ -3,3 +3,5 @@ PyAudio
 pyttsx3
 psutil
 requests
+edge-tts
+selenium
